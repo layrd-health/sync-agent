@@ -110,6 +110,22 @@ class TestUploadedFiles:
         assert len(pending) == 1
         assert pending[0].file_path == "a.pdf"
 
+    def test_reset_files_by_hashes_removes_all_matching_statuses(self, db, tmp_path):
+        folder = db.add_folder(str(tmp_path), "test")
+        db.record_upload(folder.id, "cleaned.pdf", "target-1", 100, 1.0, "cleaned")
+        db.record_upload(folder.id, "uploaded.pdf", "target-2", 200, 2.0, "uploaded")
+        db.record_upload(folder.id, "keep.pdf", "keep", 300, 3.0, "cleaned")
+
+        reset_count = db.reset_files_by_hashes(["target-1", "target-2", "target-1"])
+
+        assert reset_count == 2
+        assert db.has_file_changed(folder.id, "cleaned.pdf", "target-1")
+        assert db.has_file_changed(folder.id, "uploaded.pdf", "target-2")
+        assert not db.has_file_changed(folder.id, "keep.pdf", "keep")
+
+    def test_reset_files_by_hashes_empty_is_noop(self, db):
+        assert db.reset_files_by_hashes([]) == 0
+
 
 class TestHashFile:
     def test_consistent_hash(self, sample_file):

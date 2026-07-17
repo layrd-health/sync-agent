@@ -280,6 +280,17 @@ class SyncEngine:
             logger.info("No failed files to retry")
         return count
 
+    def repair_hashes(self, file_hashes: list[str]) -> int:
+        """Forget exact local hashes and immediately rescan the watched folders."""
+        reset_count = self.db.reset_files_by_hashes(file_hashes)
+        logger.info(
+            "Remote hash repair: requested %d hash(es), reset %d local record(s)",
+            len(file_hashes),
+            reset_count,
+        )
+        self.run_sync_cycle()
+        return reset_count
+
     @property
     def is_running(self) -> bool:
         return self._running

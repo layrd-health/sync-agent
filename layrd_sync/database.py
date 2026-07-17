@@ -277,6 +277,20 @@ class Database:
         )
         self.conn.commit()
 
+    def reset_files_by_hashes(self, file_hashes: list[str]) -> int:
+        """Delete local tracking rows for exact hashes so they can be rediscovered."""
+        unique_hashes = list(dict.fromkeys(file_hashes))
+        if not unique_hashes:
+            return 0
+
+        placeholders = ",".join("?" for _ in unique_hashes)
+        cur = self.conn.execute(
+            f"DELETE FROM uploaded_files WHERE file_hash IN ({placeholders})",
+            unique_hashes,
+        )
+        self.conn.commit()
+        return cur.rowcount
+
     def mark_file_cleaned(self, file_id: int):
         self.conn.execute(
             "UPDATE uploaded_files SET upload_status = 'cleaned' WHERE id = ?",

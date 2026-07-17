@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import re
 import sys
 import signal
 
@@ -178,6 +179,19 @@ def main():
             engine.resume()
         elif command == "retry":
             engine.retry_failed()
+        elif command == "repair_hashes":
+            hashes = (params or {}).get("hashes")
+            if not isinstance(hashes, list) or not hashes or len(hashes) > 100:
+                logger.warning("Rejected repair_hashes command: expected 1-100 hashes")
+                return
+            normalized = []
+            for value in hashes:
+                candidate = str(value).strip().lower()
+                if not re.fullmatch(r"[a-f0-9]{64}", candidate):
+                    logger.warning("Rejected repair_hashes command: invalid SHA-256")
+                    return
+                normalized.append(candidate)
+            engine.repair_hashes(list(dict.fromkeys(normalized)))
         elif command == "set_config":
             if params:
                 for key, value in params.items():
