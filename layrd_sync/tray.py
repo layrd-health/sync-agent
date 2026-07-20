@@ -65,10 +65,12 @@ class TrayApp:
         db: Database,
         sync_engine: SyncEngine,
         updater: Updater | None = None,
+        on_update_ready=None,
     ):
         self.db = db
         self.sync_engine = sync_engine
         self.updater = updater
+        self.on_update_ready = on_update_ready
         self._icon: pystray.Icon | None = None
         self._status_text = "Idle"
 
@@ -176,8 +178,10 @@ class TrayApp:
                         "Update Complete",
                     )
                 logger.info("Update applied via tray, stopping tray to let process exit")
-                if self._icon:
-                    self._icon.stop()
+                if self.on_update_ready:
+                    self.on_update_ready()
+                else:
+                    self.stop()
             else:
                 self._status_text = "Update failed"
                 self._update_menu()
@@ -221,6 +225,11 @@ class TrayApp:
     def update_status(self, text: str):
         self._status_text = text
         self._update_menu()
+
+    def stop(self):
+        """Stop the tray loop from any thread."""
+        if self._icon:
+            self._icon.stop()
 
     def run(self):
         """Start the tray icon. Blocks until quit."""

@@ -1,6 +1,7 @@
 """Tests for targeted remote repair behavior."""
 
 import os
+import threading
 import time
 
 from layrd_sync.database import Database, hash_file
@@ -57,3 +58,19 @@ def test_repair_hashes_reuploads_cleaned_file(tmp_path):
     assert db.is_file_uploaded(folder.id, file_path.name)
 
     db.close()
+
+
+def test_wait_until_idle_waits_for_active_cycle(tmp_path):
+    db = Database(db_path=tmp_path / "test.db")
+    engine = SyncEngine(db, FakeUploader())
+    engine._lock.acquire()
+
+    timer = threading.Timer(0.05, engine._lock.release)
+    timer.start()
+    try:
+        assert engine.wait_until_idle(timeout=1)
+    finally:
+        timer.join()
+        if engine._lock.locked():
+            engine._lock.release()
+        db.close()
