@@ -20,6 +20,37 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
+      - name: Run regression tests
+        run: uv run pytest -q
+
+      - name: Validate generated updater script
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          from layrd_sync.updater import _build_windows_update_script
+
+          script = _build_windows_update_script(
+              pid=1234,
+              source_dir=Path(r"C:\Users\test\AppData\Local\Temp\layrd_update\staging"),
+              app_dir=Path(r"C:\Users\test\AppData\Local\Programs\Layrd Sync"),
+              current_exe=Path(r"C:\Users\test\AppData\Local\Programs\Layrd Sync\LayrdSync.exe"),
+              tmp_dir=Path(r"C:\Users\test\AppData\Local\Temp\layrd_update"),
+          )
+          Path("generated_update.ps1").write_text(script, encoding="utf-8-sig")
+          '@ | uv run python -
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "generated_update.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | Format-List | Out-String | Write-Error
+            exit 1
+          }
+
       - name: Build executables (onedir)
         run: uv run pyinstaller layrd_sync.spec
 
@@ -39,6 +70,21 @@ jobs:
       - name: Zip dist folder for auto-update
         shell: pwsh
         run: Compress-Archive -Path "dist/LayrdSync/*" -DestinationPath "dist/LayrdSync-v2.zip"
+
+      - name: Validate auto-update bundle
+        shell: pwsh
+        run: |
+          @'
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from layrd_sync.updater import _validate_update_bundle
+
+          with tempfile.TemporaryDirectory() as temp_dir:
+              with zipfile.ZipFile("dist/LayrdSync-v2.zip") as archive:
+                  archive.extractall(temp_dir)
+              _validate_update_bundle(Path(temp_dir))
+          '@ | uv run python -
 
       - name: Upload release folder
         uses: actions/upload-artifact@v4
