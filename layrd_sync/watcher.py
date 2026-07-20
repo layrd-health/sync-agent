@@ -51,9 +51,6 @@ class FolderWatcher:
 
                 rel_path = str(file_path.relative_to(folder_path))
 
-                if self.db.is_file_uploaded(folder.id, rel_path):
-                    continue
-
                 file_hash = hash_file(file_path)
 
                 if not self.db.has_file_changed(folder.id, rel_path, file_hash):
@@ -106,6 +103,27 @@ class FolderWatcher:
                 except OSError as e:
                     logger.warning("Error hashing %s: %s", file_path, e)
         return hashes
+
+    def find_files_by_hashes(self, file_hashes: list[str]) -> list[tuple[int, str]]:
+        """Return local database keys for physical files with target hashes."""
+        targets = set(file_hashes)
+        matches: list[tuple[int, str]] = []
+        if not targets:
+            return matches
+
+        for folder in self.db.get_folders(enabled_only=True):
+            folder_path = Path(folder.path)
+            if not folder_path.exists():
+                continue
+            for file_path in self._iter_files(folder_path):
+                try:
+                    if hash_file(file_path) in targets:
+                        matches.append(
+                            (folder.id, str(file_path.relative_to(folder_path)))
+                        )
+                except OSError as e:
+                    logger.warning("Error hashing %s: %s", file_path, e)
+        return matches
 
     def _iter_files(self, root: Path):
         """Yield supported files in the top-level directory only (no recursion)."""
