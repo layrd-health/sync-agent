@@ -291,6 +291,22 @@ class Database:
         self.conn.commit()
         return cur.rowcount
 
+    def reset_files_by_paths(self, files: list[tuple[int, str]]) -> int:
+        """Delete tracking rows for exact folder/path pairs."""
+        unique_files = list(dict.fromkeys(files))
+        if not unique_files:
+            return 0
+
+        deleted = 0
+        for folder_id, file_path in unique_files:
+            cur = self.conn.execute(
+                "DELETE FROM uploaded_files WHERE folder_id = ? AND file_path = ?",
+                (folder_id, file_path),
+            )
+            deleted += cur.rowcount
+        self.conn.commit()
+        return deleted
+
     def mark_file_cleaned(self, file_id: int):
         self.conn.execute(
             "UPDATE uploaded_files SET upload_status = 'cleaned' WHERE id = ?",
