@@ -4,7 +4,7 @@ import argparse
 import logging
 import re
 import sys
-import signal
+import threading
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -156,6 +156,17 @@ def main():
     uploader = Uploader(base_url=api_url, api_key=api_key, location=location)
     engine = SyncEngine(db=db, uploader=uploader)
     updater = Updater()
+    shutdown_requested = threading.Event()
+    tray = None
+
+    def _request_update_shutdown():
+        if shutdown_requested.is_set():
+            return
+        logger.info("Update staged; requesting coordinated shutdown")
+        engine.pause()
+        shutdown_requested.set()
+        if tray is not None:
+            tray.stop()
 
     # Wire heartbeat status and command handlers
     def _get_status():
@@ -234,7 +245,7 @@ def main():
         max_instances=1,
     )
     scheduler.add_job(
-        lambda: _check_and_apply_update(updater),
+        lambda: _check_and_apply_update(updater, _request_update_shutdown),
         "interval",
         seconds=DEFAULT_UPDATE_CHECK_INTERVAL,
         id="update_check",
@@ -248,11 +259,17 @@ def main():
     if args.headless:
         logger.info("Running in headless mode. Ctrl+C to stop.")
         try:
-            signal.pause() if hasattr(signal, "pause") else _wait_forever()
+            while not shutdown_requested.wait(timeout=1):
+                pass
         except KeyboardInterrupt:
             pass
     else:
-        tray = TrayApp(db=db, sync_engine=engine, updater=updater)
+        tray = TrayApp(
+            db=db,
+            sync_engine=engine,
+            updater=updater,
+            on_update_ready=_request_update_shutdown,
+        )
 
         def on_scan_done(uploaded, failed):
             status = f"Last sync: {uploaded} uploaded"
@@ -264,7 +281,8 @@ def main():
         tray.run()
 
     logger.info("Shutting down...")
-    scheduler.shutdown(wait=False)
+    scheduler.shutdown(wait=True)
+    engine.wait_until_idle()
     heartbeat.send_heartbeat()  # final heartbeat
     uploader.close()
     updater.close()
@@ -272,21 +290,14 @@ def main():
     db.close()
 
 
-def _check_and_apply_update(updater: Updater):
+def _check_and_apply_update(updater: Updater, on_update_ready):
     """Check for updates and auto-apply if available."""
     info = updater.check_for_update()
     if info:
         logger.info("Downloading update v%s...", info.get("version"))
         if updater.download_and_apply(info):
-            logger.info("Update applied, exiting for restart")
-            sys.exit(0)
-
-
-def _wait_forever():
-    """Fallback for platforms without signal.pause()."""
-    import time
-    while True:
-        time.sleep(3600)
+            logger.info("Update staged; shutting down for restart")
+            on_update_ready()
 
 
 if __name__ == "__main__":

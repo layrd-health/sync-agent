@@ -294,3 +294,13 @@ class SyncEngine:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    def wait_until_idle(self, timeout: float | None = None) -> bool:
+        """Wait for an active sync cycle to finish before closing shared resources."""
+        if timeout is None:
+            acquired = self._lock.acquire()
+        else:
+            acquired = self._lock.acquire(timeout=timeout)
+        if acquired:
+            self._lock.release()
+        return acquired

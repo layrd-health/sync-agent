@@ -27,7 +27,20 @@ logger = logging.getLogger(__name__)
 
 GITHUB_REPO = "layrd-health/sync-agent"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-ASSET_NAME = "LayrdSync.zip"
+# Deliberately different from the legacy LayrdSync.zip channel. Versions <=0.7.1
+# use a non-transactional updater and must never be offered another compatible
+# archive. They migrate once through the full installer; versions >=0.7.2 use
+# this channel for safe automatic updates.
+ASSET_NAME = "LayrdSync-v2.zip"
+
+REQUIRED_BUNDLE_PATHS = (
+    "LayrdSync.exe",
+    "_internal",
+    "_internal/_tcl_data/init.tcl",
+    "_internal/_tk_data/tk.tcl",
+    "_internal/tcl86t.dll",
+    "_internal/tk86t.dll",
+)
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -48,6 +61,25 @@ def _extract_sha256(body: str | None, asset_name: str) -> str | None:
     if match:
         return match.group(1).lower()
     return None
+
+
+def _safe_extract_zip(archive: Path, destination: Path) -> None:
+    """Extract an update archive without allowing paths outside destination."""
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    with zipfile.ZipFile(archive, "r") as zf:
+        for member in zf.infolist():
+            target = (destination / member.filename).resolve()
+            if target != root and root not in target.parents:
+                raise ValueError(f"Unsafe path in update archive: {member.filename}")
+        zf.extractall(destination)
+
+
+def _validate_update_bundle(source_dir: Path) -> None:
+    """Reject incomplete onedir bundles before the running app is stopped."""
+    missing = [path for path in REQUIRED_BUNDLE_PATHS if not (source_dir / path).exists()]
+    if missing:
+        raise ValueError("Incomplete update bundle; missing: " + ", ".join(missing))
 
 
 class Updater:
@@ -80,13 +112,6 @@ class Updater:
                 if asset.get("name") == ASSET_NAME:
                     download_url = asset.get("browser_download_url")
                     break
-
-            if not download_url:
-                # Fallback: check for .exe (old format)
-                for asset in assets:
-                    if asset.get("name") == "LayrdSync.exe":
-                        download_url = asset.get("browser_download_url")
-                        break
 
             if not download_url:
                 logger.warning("Release %s has no %s asset", tag, ASSET_NAME)
@@ -153,57 +178,37 @@ class Updater:
         app_dir = current_exe.parent
         pid = os.getpid()
 
-        # Extract zip to a staging directory
+        # Fully extract and validate before asking the current process to exit.
         staging_dir = tmp_dir / "staging"
-        if downloaded_path.suffix == ".zip":
-            logger.info("Extracting update zip to %s", staging_dir)
-            with zipfile.ZipFile(downloaded_path, "r") as zf:
-                zf.extractall(staging_dir)
-            source_dir = staging_dir
-        else:
-            # Fallback for old single-exe format
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            source_dir = staging_dir
-            downloaded_path.rename(staging_dir / current_exe.name)
+        if downloaded_path.suffix.lower() != ".zip":
+            raise ValueError("Automatic updates require a complete onedir ZIP bundle")
+        logger.info("Extracting update zip to %s", staging_dir)
+        _safe_extract_zip(downloaded_path, staging_dir)
+        _validate_update_bundle(staging_dir)
 
-        bat_path = tmp_dir / "layrd_update.bat"
-        bat_content = f"""@echo off
-echo Waiting for LayrdSync (PID {pid}) to exit...
-:wait
-tasklist /FI "PID eq {pid}" /NH 2>NUL | findstr /B /C:"{pid} " >NUL 2>NUL
-if %errorlevel%==0 (
-    timeout /t 1 /nobreak >NUL
-    goto wait
-)
-echo Process exited. Waiting for file locks to release...
-timeout /t 3 /nobreak >NUL
+        script_path = tmp_dir / "layrd_update.ps1"
+        script_path.write_text(
+            _build_windows_update_script(
+                pid=pid,
+                source_dir=staging_dir,
+                app_dir=app_dir,
+                current_exe=current_exe,
+                tmp_dir=tmp_dir,
+            ),
+            encoding="utf-8-sig",
+        )
 
-echo Cleaning old files...
-rmdir /S /Q "{app_dir}\\_internal" >NUL 2>NUL
-
-echo Replacing app folder contents...
-set RETRIES=0
-:copy_retry
-xcopy /E /Y /Q "{source_dir}\\*" "{app_dir}\\" >NUL 2>NUL
-if errorlevel 1 (
-    set /a RETRIES+=1
-    if %RETRIES% GEQ 10 (
-        echo Update failed after 10 retries
-        exit /b 1
-    )
-    timeout /t 1 /nobreak >NUL
-    goto copy_retry
-)
-echo Relaunching LayrdSync...
-start "" /D "{app_dir}" "{current_exe}"
-timeout /t 3 /nobreak >NUL
-rmdir /S /Q "{tmp_dir}" >NUL 2>NUL
-"""
-        bat_path.write_text(bat_content)
-
-        logger.info("Launching update script: %s", bat_path)
+        logger.info("Launching transactional update script: %s", script_path)
         subprocess.Popen(
-            ["cmd", "/c", str(bat_path)],
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
             creationflags=subprocess.CREATE_NO_WINDOW,
             close_fds=True,
         )
@@ -211,3 +216,117 @@ rmdir /S /Q "{tmp_dir}" >NUL 2>NUL
 
     def close(self):
         self._client.close()
+
+
+def _ps_quote(path: Path) -> str:
+    return str(path).replace("'", "''")
+
+
+def _build_windows_update_script(
+    *,
+    pid: int,
+    source_dir: Path,
+    app_dir: Path,
+    current_exe: Path,
+    tmp_dir: Path,
+) -> str:
+    """Build a rollback-capable updater that publishes the executable last."""
+    source = _ps_quote(source_dir)
+    app = _ps_quote(app_dir)
+    exe = _ps_quote(current_exe)
+    temp = _ps_quote(tmp_dir)
+    return f"""$ErrorActionPreference = 'Stop'
+$sourceDir = '{source}'
+$appDir = '{app}'
+$currentExe = '{exe}'
+$tempDir = '{temp}'
+$backupDir = Join-Path $tempDir 'backup'
+$stateDir = Join-Path $env:LOCALAPPDATA 'LayrdSync'
+$logFile = Join-Path $stateDir 'update.log'
+$exeNames = @('LayrdSync.exe', 'LayrdSyncDebug.exe')
+$backedUpExeNames = @()
+$publishedExeNames = @()
+$runtimeBackedUp = $false
+$newRuntimePublished = $false
+
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+function Write-UpdateLog([string]$message) {{
+    Add-Content -Path $logFile -Value "$(Get-Date -Format o) $message"
+}}
+
+Write-UpdateLog 'Waiting for PID {pid} to exit'
+Wait-Process -Id {pid} -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+
+try {{
+    # Remove every launchable executable before touching the runtime. A user
+    # can never start Layrd Sync against a half-published _internal directory.
+    foreach ($name in $exeNames) {{
+        $installed = Join-Path $appDir $name
+        if (Test-Path $installed) {{
+            Move-Item -Force $installed (Join-Path $backupDir $name)
+            $backedUpExeNames += $name
+        }}
+    }}
+
+    $installedInternal = Join-Path $appDir '_internal'
+    if (Test-Path $installedInternal) {{
+        Move-Item -Force $installedInternal (Join-Path $backupDir '_internal')
+        $runtimeBackedUp = $true
+    }}
+
+    # The staged runtime is complete and validated. Publish it before the EXE.
+    Move-Item -Force (Join-Path $sourceDir '_internal') $installedInternal
+    $newRuntimePublished = $true
+    Get-ChildItem -File $sourceDir | Where-Object {{ $exeNames -notcontains $_.Name }} |
+        Copy-Item -Force -Destination $appDir
+    foreach ($name in $exeNames) {{
+        $staged = Join-Path $sourceDir $name
+        if (Test-Path $staged) {{
+            Copy-Item -Force $staged (Join-Path $appDir $name)
+            $publishedExeNames += $name
+        }}
+    }}
+
+    $required = @(
+        (Join-Path $appDir 'LayrdSync.exe'),
+        (Join-Path $appDir '_internal\\_tcl_data\\init.tcl'),
+        (Join-Path $appDir '_internal\\_tk_data\\tk.tcl'),
+        (Join-Path $appDir '_internal\\tcl86t.dll'),
+        (Join-Path $appDir '_internal\\tk86t.dll')
+    )
+    foreach ($path in $required) {{
+        if (-not (Test-Path $path)) {{ throw "Published update is missing $path" }}
+    }}
+
+    Write-UpdateLog 'Update published; launching new version'
+    $process = Start-Process -FilePath $currentExe -WorkingDirectory $appDir -PassThru
+    Start-Sleep -Seconds 5
+    if ($process.HasExited) {{ throw "Updated process exited with code $($process.ExitCode)" }}
+
+    Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+    Write-UpdateLog 'Update completed successfully'
+}} catch {{
+    Write-UpdateLog "Update failed; rolling back: $($_.Exception.Message)"
+    foreach ($name in $publishedExeNames) {{
+        Remove-Item -Force (Join-Path $appDir $name) -ErrorAction SilentlyContinue
+    }}
+    if ($newRuntimePublished) {{
+        Remove-Item -Recurse -Force (Join-Path $appDir '_internal') -ErrorAction SilentlyContinue
+    }}
+    if ($runtimeBackedUp -and (Test-Path (Join-Path $backupDir '_internal'))) {{
+        Move-Item -Force (Join-Path $backupDir '_internal') (Join-Path $appDir '_internal')
+    }}
+    foreach ($name in $backedUpExeNames) {{
+        $backupExe = Join-Path $backupDir $name
+        if (Test-Path $backupExe) {{
+            Move-Item -Force $backupExe (Join-Path $appDir $name)
+        }}
+    }}
+    if (Test-Path $currentExe) {{
+        Start-Process -FilePath $currentExe -WorkingDirectory $appDir
+    }}
+    exit 1
+}}
+"""
