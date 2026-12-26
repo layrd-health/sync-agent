@@ -48,6 +48,10 @@ class FolderWatcher:
             return 0
         return min(seconds, DEFAULT_RECHECK_SECONDS) if seconds > 0 else 0
 
+    def read_hash(self, path: Path) -> str:
+        """Hash a file from its contents, never from memory."""
+        return self._hashes.read_now(path)
+
     def scan_folder(self, folder: WatchedFolder) -> list[NewFile]:
         """Scan a single folder and return files that need uploading."""
         folder_path = Path(folder.path)

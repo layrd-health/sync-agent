@@ -1,0 +1,52 @@
+# TEMPORARY: one-off Windows checks for this PR. Removed before review. Publishes nothing.
+name: Windows check (temporary)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  shares:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install . pytest && pip uninstall -y layrd-sync-agent
+      - name: Old agent source, an SMB share, and a FAT32 volume shared over SMB
+        shell: pwsh
+        run: |
+          git worktree add old v0.7.3
+          mkdir C:\share; New-SmbShare -Name faxes -Path C:\share -FullAccess Everyone
+          @"
+          create vdisk file=C:\fat.vhd maximum=1500 type=expandable
+          select vdisk file=C:\fat.vhd
+          attach vdisk
+          create partition primary
+          format fs=fat32 quick label=FAT
+          assign letter=T
+          "@ | Out-File -Encoding ascii C:\dp.txt
+          diskpart /s C:\dp.txt
+          New-SmbShare -Name fatfaxes -Path T:\ -FullAccess Everyone
+      - name: Tests with every temp folder on FAT32
+        run: python -m pytest tests -q --basetemp=T:\pt
+        continue-on-error: true
+      - run: python wincheck/shares.py
+  packaged:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev
+      - run: uv run pyinstaller layrd_sync.spec
+      - name: Released 0.7.3, then this build, then 0.7.3 again, on one local database
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download v0.7.3 -R $env:GITHUB_REPOSITORY -p LayrdSync-v2.zip
+          Expand-Archive LayrdSync-v2.zip old
+          mkdir C:\share; New-SmbShare -Name faxes -Path C:\share -FullAccess Everyone
+          uv run python wincheck/packaged.py old\LayrdSyncDebug.exe dist\LayrdSync\LayrdSyncDebug.exe

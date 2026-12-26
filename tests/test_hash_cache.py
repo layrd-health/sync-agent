@@ -69,7 +69,7 @@ def test_unchanged_file_is_not_read_again_once_settled(cache, reads, clock, tmp_
     assert len(reads) == 4
 
 
-def test_every_file_is_read_again_after_the_recheck_time(cache, clock, tmp_path, monkeypatch):
+def test_every_file_is_read_again_after_the_recheck_time(cache, reads, clock, tmp_path, monkeypatch):
     """A replacement with the same size, times and file ID is still found."""
     path = write(tmp_path / "fax.pdf", b"one")
     same = hash_cache._signature(path)
@@ -80,9 +80,14 @@ def test_every_file_is_read_again_after_the_recheck_time(cache, clock, tmp_path,
     assert cache.get(path, 3600) == old_hash
     clock.mono += 3600
     assert cache.get(path, 3600) == hash_file(path) != old_hash
-    clock.mono += 30  # new content has to settle again
-    write(path, b"six")
-    assert cache.get(path, 3600) == hash_file(path)
+    # Its size and times can't be relied on, so nothing is skipped from now on.
+    clock.mono += SETTLE_SECONDS
+    cache.get(path, 3600)
+    reads.clear()
+    for _ in range(3):
+        clock.mono += 30
+        cache.get(path, 3600)
+    assert len(reads) == 3
 
 
 @pytest.mark.parametrize("change", ["size", "modified", "replaced"])
@@ -108,6 +113,17 @@ def test_coarse_share_times_are_covered_by_settling(cache, clock, tmp_path, monk
     write(path, b"two")
     clock.mono += wait
     assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+
+
+def test_slowly_written_file_is_read_until_it_stops_changing(cache, clock, tmp_path, monkeypatch):
+    """Windows can hold back size and date changes while the writer still has the file open."""
+    path = write(tmp_path / "fax.pdf", b"part 0")
+    same = hash_cache._signature(path)
+    monkeypatch.setattr(hash_cache, "_signature", lambda *_: same)
+    for part in range(60):  # 30 minutes
+        write(path, b"part %d" % part)
+        assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+        clock.mono += 30
 
 
 @pytest.mark.parametrize("skew", [-2 * 86_400, -90_000])
@@ -293,4 +309,70 @@ def test_files_that_left_the_inbox_are_forgotten(tmp_path, clock):
     (inbox / "a.pdf").unlink()
     engine.run_sync_cycle()
     assert [Path(p).name for p in engine.watcher._hashes._known] == ["b.pdf"]
+    db.close()
+
+
+def test_replaced_file_is_uploaded_and_not_moved_to_recycle(tmp_path, clock, monkeypatch):
+    """The backend finished with the old fax, but another one now sits under its name."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = write(inbox / "fax.pdf", b"one")
+    old_hash = hash_file(path)
+    db = Database(db_path=tmp_path / "state.db")
+    db.add_folder(str(inbox), "fax")
+    server = FakeServer()
+    engine = SyncEngine(db, server)
+    for _ in range(3):
+        engine.run_sync_cycle()
+        clock.mono += SETTLE_SECONDS
+
+    same = hash_cache._signature(path)
+    monkeypatch.setattr(hash_cache, "_signature", lambda *_: same)
+    write(path, b"two")
+    server.ready.add(old_hash)
+    engine.run_sync_cycle()
+    assert path.read_bytes() == b"two"
+    engine.run_sync_cycle()
+    assert [e[2] for e in server.log if e[0] == "upload"] == [old_hash, hash_file(path)]
+    server.ready.add(hash_file(path))
+    engine.run_sync_cycle()
+    assert [p.read_bytes() for p in (inbox / RECYCLE_FOLDER_NAME).iterdir()] == [b"two"]
+    db.close()
+
+
+def test_off_switch_applies_from_the_next_poll(tmp_path, clock):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    write(inbox / "fax.pdf", b"one")
+    db = Database(db_path=tmp_path / "state.db")
+    db.add_folder(str(inbox), "fax")
+    engine = SyncEngine(db, FakeServer())
+    reads, real = [], engine.watcher._hashes._read_hash
+    engine.watcher._hashes._read_hash = lambda p: reads.append(p) or real(p)
+    for _ in range(3):
+        engine.run_sync_cycle()
+        clock.mono += SETTLE_SECONDS
+    reads.clear()
+    engine.run_sync_cycle()
+    assert len(reads) == 0
+    db.set_config("file_recheck_seconds", "0")
+    engine.run_sync_cycle()
+    assert len(reads) == 2  # the scan and the inbox report, as before
+    db.close()
+
+
+def test_nothing_is_stored_in_the_local_database(tmp_path, clock):
+    """So an older version can open it, and an upgrade starts by reading every file."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    write(inbox / "fax.pdf", b"one")
+    db = Database(db_path=tmp_path / "state.db")
+    db.add_folder(str(inbox), "fax")
+    engine = SyncEngine(db, FakeServer())
+    engine.run_sync_cycle()
+    before = list(db.conn.iterdump())
+    for _ in range(5):
+        clock.mono += SETTLE_SECONDS
+        engine.run_sync_cycle()
+    assert list(db.conn.iterdump()) == before
     db.close()

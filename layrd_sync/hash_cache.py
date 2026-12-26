@@ -5,12 +5,15 @@ share busy all day, so a hash is reused while the file looks the same: size, mod
 or change time, and file ID. Anything doubtful means a full read, as if there were no cache.
 """
 
+import logging
 import os
 import stat
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # A hash is reused only if the file was read again at least this long after it was first seen. Some
 # shares keep times to only 2 seconds and Windows caches file details for about 10, so an early
@@ -49,25 +52,26 @@ class HashCache:
     def __init__(self, read_hash: Callable[[Path], str]):
         self._read_hash = read_hash
         self._known: dict[str, _Known] = {}
+        self._trusted = True
 
     def get(self, path: Path, recheck_seconds: float, st: os.stat_result | None = None) -> str:
         """Return the file's hash, reading the file unless it is known and unchanged.
 
         Pass ``st`` if the file's details were just fetched, to save asking the share again.
         """
-        if recheck_seconds <= 0:
+        if recheck_seconds <= 0 or not self._trusted:
             return self._read_hash(path)
 
         key = str(path)
         before = _signature(path, st)
         known = self._known.get(key)
         started = time.monotonic()
-        if (
+        settled = (
             known is not None
             and known.signature == before
             and known.read_at - known.first_seen >= SETTLE_SECONDS
-            and 0 <= started - known.read_at < recheck_seconds
-        ):
+        )
+        if settled and 0 <= started - known.read_at < recheck_seconds:
             return known.file_hash
 
         file_hash = self._read_hash(path)
@@ -75,9 +79,22 @@ class HashCache:
             self._known.pop(key, None)  # changed while being read
         elif known is not None and known.signature == before and known.file_hash == file_hash:
             known.read_at = started
+        elif settled:
+            # Neither size nor times showed the change, so they can't be relied on here.
+            logger.warning(
+                "%s changed without a new size or date; reading every file on every poll from now on",
+                path,
+            )
+            self._trusted = False
+            self._known.clear()
         else:
             self._known[key] = _Known(before, file_hash, started, started)
         return file_hash
+
+    def read_now(self, path: Path) -> str:
+        """Read the file whatever is remembered, and make the next poll read it again."""
+        self._known.pop(str(path), None)
+        return self._read_hash(path)
 
     def keep_only(self, paths: Iterable[Path]) -> None:
         """Forget files that have left the inbox."""
