@@ -56,8 +56,9 @@ if sys.argv[1] == "child":
                 else: fault[w] = ("in" if w == "listdir" else name, boom)
         T.append(["poll", k]); on[0] = True
         try: e.run_sync_cycle()
+        except OSError as x: T.append(["raised", type(x).__name__, str(x).replace(str(top), "")])
         finally: on[0] = False
-        if r.random() < .1: h = [hashed(p) for p in inbox.iterdir() if p.is_file()][:2]; on[0] = True; e.repair_hashes(h); on[0] = False
+        if r.random() < .1: h = [hashed(p) for p in inbox.iterdir() if p.is_file()][:2]; fault.clear(); on[0] = True; e.repair_hashes(h); on[0] = False
         if r.random() < .5: fault.clear()
     T.append(["disk", sorted(str(p.relative_to(top)) for p in top.rglob("*"))])
     rows = [list(map(str, x)) for x in e.db.conn.execute("SELECT folder_id, file_path, file_hash, file_size, modified_at, upload_status, retry_count FROM uploaded_files")]
