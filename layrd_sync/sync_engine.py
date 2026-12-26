@@ -251,6 +251,19 @@ class SyncEngine:
 
                 src = Path(folder_path) / uf.file_path
                 if src.exists():
+                    # If hashes can be remembered from earlier polls, only move the exact file the
+                    # backend finished with; a different one is uploaded by the next scan.
+                    if self.watcher.may_skip_reads:
+                        try:
+                            if self.watcher.read_hash(src) != uf.file_hash:
+                                logger.warning(
+                                    "Not cleaning up %s: its contents have changed", src.name
+                                )
+                                continue
+                        except OSError as e:
+                            logger.warning("Error reading %s before clean-up: %s", src, e)
+                            continue
+
                     recycle_dir = Path(folder_path) / RECYCLE_FOLDER_NAME
                     recycle_dir.mkdir(exist_ok=True)
                     dest = recycle_dir / src.name
