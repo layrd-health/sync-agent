@@ -81,8 +81,9 @@ def test_every_file_is_read_again_after_the_recheck_time(cache, reads, clock, tm
     clock.mono += 3600
     assert cache.get(path, 3600) == hash_file(path) != old_hash
     # Its size and times can't be relied on, so nothing is skipped from now on.
-    clock.mono += SETTLE_SECONDS
-    cache.get(path, 3600)
+    for _ in range(3):
+        clock.mono += SETTLE_SECONDS
+        cache.get(path, 3600)
     reads.clear()
     for _ in range(3):
         clock.mono += 30
