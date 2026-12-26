@@ -30,7 +30,7 @@ if sys.argv[1] == "child":
         def check_exists(s, h): T.append(["exists", h]); return [x for x in h if x in s.stored]
         def check_cleanup(s, h): T.append(["cleanup", h]); return [x for x in h if x in s.ready]
         def reconcile(s, h): T.append(["inbox", h]); return {}
-    r2 = random.Random(1); srv = Server(); clock = 1.7e9
+    r2 = random.Random(1); srv = Server(); clock = 1.7e9; num = 0
     def start():
         db = database.Database(db_path=state / "s.db"); db.add_folder(str(inbox), "fax")
         if value != "unset": db.set_config("file_recheck_seconds", value)
@@ -41,15 +41,15 @@ if sys.argv[1] == "child":
     for k in range(40):
         for _ in range(r.randint(0, 3)):
             files = sorted(p for p in inbox.iterdir() if p.is_file()); a = r.choice("nnnnoomcdrsbxf") if files else "n"; f = r.choice(files) if files else None
-            clock += 7
-            if a in "no": p = f if a == "o" else inbox / f"n{k}_{len(T)}{r.choice(['.pdf', '.TIF', '.txt'])}"; p.write_bytes(b"%09d" % r.randrange(10**9)); os.utime(p, (clock, clock))
-            elif a == "m": f.rename(inbox / f"m{len(T)}.pdf")
-            elif a == "c": shutil.copy2(f, inbox / f"c{len(T)}.pdf")
+            clock += 7; num += 1
+            if a in "no": p = f if a == "o" else inbox / f"n{num}{r.choice(['.pdf', '.TIF', '.txt'])}"; p.write_bytes(b"%09d" % r.randrange(10**9)); os.utime(p, (clock, clock))
+            elif a == "m": f.rename(inbox / f"m{num}.pdf")
+            elif a == "c": shutil.copy2(f, inbox / f"c{num}.pdf")
             elif a == "d": f.unlink()
             elif a == "r": srv.ready.add(hashed(f))
             elif a == "s": srv.stored.discard(hashed(f))
             elif a == "b": e.db.close(); e = start()
-            elif a == "x": (inbox / f"dir{len(T)}.pdf").mkdir(exist_ok=True)
+            elif a == "x": (inbox / f"dir{num}.pdf").mkdir(exist_ok=True)
             elif a == "f":  # a lock, a lost share, a failed move, or staff filing it mid-scan
                 fault.clear(); w = r.choice(["open", "stat", "listdir", "rename", "gone"]); name = f.name
                 if w == "gone": fault["stat"] = (name, lambda n, f=f: (on.__setitem__(0, False), f.unlink(missing_ok=True), on.__setitem__(0, True)))
