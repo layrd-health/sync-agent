@@ -11,7 +11,7 @@ import pytest
 
 from layrd_sync import hash_cache, watcher
 from layrd_sync.database import Database, hash_file
-from layrd_sync.hash_cache import DEFAULT_RECHECK_SECONDS, SETTLE_SECONDS, HashCache
+from layrd_sync.hash_cache import MAX_RECHECK_SECONDS, SETTLE_SECONDS, HashCache
 from layrd_sync.sync_engine import RECYCLE_FOLDER_NAME, SyncEngine
 from layrd_sync.uploader import UploadResult
 
@@ -51,21 +51,21 @@ def write(path: Path, content: bytes, modified: float = OLD) -> Path:
 
 def settle(cache, clock, path):
     """Read a file, wait until it counts as settled, and read it once more."""
-    cache.get(path, DEFAULT_RECHECK_SECONDS)
+    cache.get(path, MAX_RECHECK_SECONDS)
     clock.mono += SETTLE_SECONDS
-    cache.get(path, DEFAULT_RECHECK_SECONDS)
+    cache.get(path, MAX_RECHECK_SECONDS)
 
 
 def test_unchanged_file_is_not_read_again_once_settled(cache, reads, clock, tmp_path):
     path = write(tmp_path / "fax.pdf", b"one")
     expected = hash_file(path)
     for _ in range(3):  # not settled yet: read every time
-        assert cache.get(path, DEFAULT_RECHECK_SECONDS) == expected
+        assert cache.get(path, MAX_RECHECK_SECONDS) == expected
         clock.mono += 30
     assert len(reads) == 3
     clock.mono += SETTLE_SECONDS
     for _ in range(5):  # one last read, then none
-        assert cache.get(path, DEFAULT_RECHECK_SECONDS) == expected
+        assert cache.get(path, MAX_RECHECK_SECONDS) == expected
     assert len(reads) == 4
 
 
@@ -101,7 +101,7 @@ def test_changed_file_is_read(cache, clock, tmp_path, change):
         write(path, b"two", OLD + 0.000_1)
     else:  # another file moved over it, with the same size and modified time
         os.replace(write(tmp_path / "other.pdf", b"two"), path)
-    assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+    assert cache.get(path, MAX_RECHECK_SECONDS) == hash_file(path)
 
 
 @pytest.mark.parametrize("wait", [30, SETTLE_SECONDS * 2])  # the second: the PC slept, or a slow poll
@@ -110,10 +110,10 @@ def test_coarse_share_times_are_covered_by_settling(cache, clock, tmp_path, monk
     path = write(tmp_path / "fax.pdf", b"one")
     same = hash_cache._signature(path)
     monkeypatch.setattr(hash_cache, "_signature", lambda *_: same)
-    cache.get(path, DEFAULT_RECHECK_SECONDS)
+    cache.get(path, MAX_RECHECK_SECONDS)
     write(path, b"two")
     clock.mono += wait
-    assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+    assert cache.get(path, MAX_RECHECK_SECONDS) == hash_file(path)
 
 
 def test_slowly_written_file_is_read_until_it_stops_changing(cache, clock, tmp_path, monkeypatch):
@@ -123,7 +123,7 @@ def test_slowly_written_file_is_read_until_it_stops_changing(cache, clock, tmp_p
     monkeypatch.setattr(hash_cache, "_signature", lambda *_: same)
     for part in range(60):  # 30 minutes
         write(path, b"part %d" % part)
-        assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+        assert cache.get(path, MAX_RECHECK_SECONDS) == hash_file(path)
         clock.mono += 30
 
 
@@ -134,7 +134,7 @@ def test_file_dated_in_the_future_is_always_read(cache, reads, clock, tmp_path, 
     clock.skew = skew  # the PC's date jumped back
     reads.clear()
     for _ in range(3):
-        cache.get(path, DEFAULT_RECHECK_SECONDS)
+        cache.get(path, MAX_RECHECK_SECONDS)
     assert len(reads) == 3
 
 
@@ -156,9 +156,9 @@ def test_failed_file_details_mean_a_read(cache, reads, clock, tmp_path, monkeypa
     monkeypatch.setattr(
         hash_cache, "os", SimpleNamespace(stat=lambda p: (_ for _ in ()).throw(OSError("share error")))
     )
-    assert cache.get(path, DEFAULT_RECHECK_SECONDS) == hash_file(path)
+    assert cache.get(path, MAX_RECHECK_SECONDS) == hash_file(path)
     monkeypatch.setattr(hash_cache, "os", SimpleNamespace(stat=real))
-    cache.get(path, DEFAULT_RECHECK_SECONDS)  # nothing was remembered from the doubtful read
+    cache.get(path, MAX_RECHECK_SECONDS)  # nothing was remembered from the doubtful read
     assert len(reads) == 2
 
 
@@ -171,24 +171,28 @@ def test_file_changed_while_being_read_is_not_remembered(clock, tmp_path):
         return result
 
     cache = HashCache(slow_read)
-    cache.get(path, DEFAULT_RECHECK_SECONDS)
+    cache.get(path, MAX_RECHECK_SECONDS)
     assert cache._known == {}
 
 
 def test_missing_file_still_raises(cache, clock, tmp_path):
     with pytest.raises(OSError):
-        cache.get(tmp_path / "gone.pdf", DEFAULT_RECHECK_SECONDS)
+        cache.get(tmp_path / "gone.pdf", MAX_RECHECK_SECONDS)
 
 
 @pytest.mark.parametrize("value,expected", [
-    (None, DEFAULT_RECHECK_SECONDS), ("600", 600), ("0", 0), ("-5", 0), ("abc", 0), ("nan", 0),
-    ("999999", DEFAULT_RECHECK_SECONDS), ("inf", DEFAULT_RECHECK_SECONDS),
+    (None, 0), ("0", 0), ("-5", 0), ("", 0), ("abc", 0), ("nan", 0), ("None", 0), ("True", 0),
+    ("600", 600), ("3600", 3600), ("3600.0", 3600), ("999999", MAX_RECHECK_SECONDS),
+    ("inf", MAX_RECHECK_SECONDS),
 ])
 def test_recheck_setting(tmp_path, value, expected):
+    """Off unless it is a positive number. set_config stores str(value), so null becomes "None"."""
     db = Database(db_path=tmp_path / "test.db")
     if value is not None:
         db.set_config("file_recheck_seconds", value)
-    assert watcher.FolderWatcher(db)._recheck_seconds() == expected
+    db.close()
+    db = Database(db_path=tmp_path / "test.db")  # kept over a restart
+    assert watcher.FolderWatcher(db).recheck_seconds() == expected
     db.close()
 
 
@@ -264,8 +268,8 @@ def run_history(root: Path, seed: int, clock, recheck: str | None):
 
 @pytest.mark.parametrize("seed", range(25))
 def test_same_uploads_moves_and_reports_as_reading_every_file(tmp_path, clock, seed):
-    always_read = run_history(tmp_path / "a", seed, clock, recheck="0")
-    skipping = run_history(tmp_path / "b", seed, clock, recheck=None)
+    always_read = run_history(tmp_path / "a", seed, clock, recheck=None)
+    skipping = run_history(tmp_path / "b", seed, clock, recheck="3600")
 
     def comparable(log):  # uploads within one poll follow the folder's listing order
         polls, uploads = [], []
@@ -285,6 +289,7 @@ def test_repair_reads_every_file(tmp_path, clock, monkeypatch):
     path = write(inbox / "fax.pdf", b"one")
     db = Database(db_path=tmp_path / "state.db")
     db.add_folder(str(inbox), "fax")
+    db.set_config("file_recheck_seconds", "3600")
     server = FakeServer()
     engine = SyncEngine(db, server)
     for _ in range(3):
@@ -305,6 +310,7 @@ def test_files_that_left_the_inbox_are_forgotten(tmp_path, clock):
     write(inbox / "b.pdf", b"b")
     db = Database(db_path=tmp_path / "state.db")
     db.add_folder(str(inbox), "fax")
+    db.set_config("file_recheck_seconds", "3600")
     engine = SyncEngine(db, FakeServer())
     engine.run_sync_cycle()
     (inbox / "a.pdf").unlink()
@@ -321,6 +327,7 @@ def test_replaced_file_is_uploaded_and_not_moved_to_recycle(tmp_path, clock, mon
     old_hash = hash_file(path)
     db = Database(db_path=tmp_path / "state.db")
     db.add_folder(str(inbox), "fax")
+    db.set_config("file_recheck_seconds", "3600")
     server = FakeServer()
     engine = SyncEngine(db, server)
     for _ in range(3):
@@ -341,7 +348,7 @@ def test_replaced_file_is_uploaded_and_not_moved_to_recycle(tmp_path, clock, mon
     db.close()
 
 
-def test_off_switch_applies_from_the_next_poll(tmp_path, clock):
+def test_switching_on_and_off_applies_from_the_next_poll(tmp_path, clock, monkeypatch):
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     write(inbox / "fax.pdf", b"one")
@@ -350,15 +357,68 @@ def test_off_switch_applies_from_the_next_poll(tmp_path, clock):
     engine = SyncEngine(db, FakeServer())
     reads, real = [], engine.watcher._hashes._read_hash
     engine.watcher._hashes._read_hash = lambda p: reads.append(p) or real(p)
+
+    def reads_in_last_of(polls):
+        for _ in range(polls):
+            clock.mono += SETTLE_SECONDS
+            reads.clear()
+            engine.run_sync_cycle()
+        return len(reads)
+
+    assert reads_in_last_of(5) == 2  # off: the scan and the inbox report, on every poll
+    db.set_config("file_recheck_seconds", "3600")
+    assert reads_in_last_of(1) == 2  # nothing was remembered while it was off
+    assert reads_in_last_of(3) == 0
+    db.set_config("file_recheck_seconds", "0")
+    assert reads_in_last_of(1) == 2
+    assert engine.watcher._hashes._known == {}
+    db.close()
+
+
+def test_switching_off_during_a_poll_keeps_that_poll_safe(tmp_path, clock, monkeypatch):
+    """The scan used a remembered hash, so the clean-up after it must still check the file."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = write(inbox / "fax.pdf", b"one")
+    db = Database(db_path=tmp_path / "state.db")
+    db.add_folder(str(inbox), "fax")
+    db.set_config("file_recheck_seconds", "3600")
+    server = FakeServer()
+    engine = SyncEngine(db, server)
     for _ in range(3):
         engine.run_sync_cycle()
         clock.mono += SETTLE_SECONDS
-    reads.clear()
+    server.ready.add(hash_file(path))
+    same = hash_cache._signature(path)
+    monkeypatch.setattr(hash_cache, "_signature", lambda *_: same)
+    write(path, b"two")
+    server.reconcile = lambda hashes: db.set_config("file_recheck_seconds", "0")
     engine.run_sync_cycle()
-    assert len(reads) == 0
-    db.set_config("file_recheck_seconds", "0")
+    assert path.read_bytes() == b"two"
+    db.close()
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+def test_nothing_new_runs_while_it_is_off(tmp_path, clock, monkeypatch, value):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("only used when skipping is on")
+
+    monkeypatch.setattr(watcher, "os", SimpleNamespace(scandir=unexpected))
+    monkeypatch.setattr(hash_cache, "_signature", unexpected)
+    monkeypatch.setattr(watcher.FolderWatcher, "read_hash", unexpected)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = write(inbox / "fax.pdf", b"one")
+    db = Database(db_path=tmp_path / "state.db")
+    db.add_folder(str(inbox), "fax")
+    if value is not None:
+        db.set_config("file_recheck_seconds", value)
+    server = FakeServer()
+    engine = SyncEngine(db, server)
     engine.run_sync_cycle()
-    assert len(reads) == 2  # the scan and the inbox report, as before
+    server.ready.add(hash_file(path))
+    engine.run_sync_cycle()
+    assert [p.name for p in (inbox / RECYCLE_FOLDER_NAME).iterdir()] == ["fax.pdf"]
     db.close()
 
 
@@ -369,6 +429,7 @@ def test_nothing_is_stored_in_the_local_database(tmp_path, clock):
     write(inbox / "fax.pdf", b"one")
     db = Database(db_path=tmp_path / "state.db")
     db.add_folder(str(inbox), "fax")
+    db.set_config("file_recheck_seconds", "3600")
     engine = SyncEngine(db, FakeServer())
     engine.run_sync_cycle()
     before = list(db.conn.iterdump())

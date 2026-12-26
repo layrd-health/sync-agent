@@ -1,5 +1,7 @@
 """Remembers file hashes between polls so unchanged files aren't read again.
 
+Off unless "file_recheck_seconds" is set; see FolderWatcher.recheck_seconds.
+
 Every poll needs the hash of every file in the inbox. Reading them all each time keeps an office
 share busy all day, so a hash is reused while the file looks the same: size, modified time, creation
 or change time, and file ID. Anything doubtful means a full read, as if there were no cache.
@@ -20,8 +22,8 @@ logger = logging.getLogger(__name__)
 # change may not show.
 SETTLE_SECONDS = 300
 
-# Read every file again this often, to catch a file replaced with the same size and times.
-DEFAULT_RECHECK_SECONDS = 3600
+# Read every file again at least this often, to catch one replaced with the same size and times.
+MAX_RECHECK_SECONDS = 3600
 
 Signature = tuple[int, int, int, int]
 
@@ -59,6 +61,8 @@ class HashCache:
 
         Pass ``st`` if the file's details were just fetched, to save asking the share again.
         """
+        if recheck_seconds <= 0:
+            self._known.clear()  # switched off: start afresh if it is switched on again
         if recheck_seconds <= 0 or not self._trusted:
             return self._read_hash(path)
 

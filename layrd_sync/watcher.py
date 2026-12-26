@@ -7,7 +7,7 @@ from pathlib import Path
 from dataclasses import dataclass
 
 from .database import Database, WatchedFolder, hash_file
-from .hash_cache import DEFAULT_RECHECK_SECONDS, HashCache
+from .hash_cache import MAX_RECHECK_SECONDS, HashCache
 
 logger = logging.getLogger(__name__)
 
@@ -33,20 +33,24 @@ class FolderWatcher:
     def __init__(self, db: Database):
         self.db = db
         self._hashes = HashCache(hash_file)
+        self._recheck = 0.0  # for the current poll, so a remote change applies from the next one
 
-    def _recheck_seconds(self) -> float:
-        """How often unchanged files are read again anyway; 0 reads every file on every poll.
+    def recheck_seconds(self) -> float:
+        """How often unchanged files are read again anyway, or 0 to read every file on every poll.
 
-        Can be changed remotely with the set_config command, key "file_recheck_seconds".
+        0 unless the config key "file_recheck_seconds" holds a positive number. The set_config
+        command sets it on one PC at a time.
         """
-        value = self.db.get_config("file_recheck_seconds")
-        if value is None:
-            return DEFAULT_RECHECK_SECONDS
         try:
-            seconds = float(value)
+            seconds = float(self.db.get_config("file_recheck_seconds", "0"))
         except ValueError:
             return 0
-        return min(seconds, DEFAULT_RECHECK_SECONDS) if seconds > 0 else 0
+        return min(seconds, MAX_RECHECK_SECONDS) if seconds > 0 else 0
+
+    @property
+    def may_skip_reads(self) -> bool:
+        """Whether this poll may have used a hash remembered from an earlier one."""
+        return self._recheck > 0
 
     def read_hash(self, path: Path) -> str:
         """Hash a file from its contents, never from memory."""
@@ -61,9 +65,8 @@ class FolderWatcher:
 
         new_files: list[NewFile] = []
         now = time.time()
-        recheck = self._recheck_seconds()
 
-        for file_path in self._iter_files(folder_path):
+        for file_path in self._iter_files(folder_path, use_listing=self.may_skip_reads):
             try:
                 stat = file_path.stat()
 
@@ -73,7 +76,7 @@ class FolderWatcher:
 
                 rel_path = str(file_path.relative_to(folder_path))
 
-                file_hash = self._hashes.get(file_path, recheck, stat)
+                file_hash = self._hashes.get(file_path, self._recheck, stat)
 
                 if not self.db.has_file_changed(folder.id, rel_path, file_hash):
                     continue
@@ -100,7 +103,8 @@ class FolderWatcher:
         return new_files
 
     def scan_all(self) -> list[NewFile]:
-        """Scan all enabled watched folders."""
+        """Scan all enabled watched folders. This starts a poll."""
+        self._recheck = self.recheck_seconds()
         folders = self.db.get_folders(enabled_only=True)
         all_new: list[NewFile] = []
         for folder in folders:
@@ -116,15 +120,14 @@ class FolderWatcher:
         """
         hashes: list[str] = []
         present: list[Path] = []
-        recheck = self._recheck_seconds()
         for folder in self.db.get_folders(enabled_only=True):
             folder_path = Path(folder.path)
             if not folder_path.exists():
                 continue
-            for file_path in self._iter_files(folder_path):
+            for file_path in self._iter_files(folder_path, use_listing=self.may_skip_reads):
                 present.append(file_path)
                 try:
-                    hashes.append(self._hashes.get(file_path, recheck))
+                    hashes.append(self._hashes.get(file_path, self._recheck))
                 except OSError as e:
                     logger.warning("Error hashing %s: %s", file_path, e)
         self._hashes.keep_only(present)
@@ -155,16 +158,24 @@ class FolderWatcher:
                     logger.warning("Error hashing %s: %s", file_path, e)
         return matches
 
-    def _iter_files(self, root: Path):
-        """Yield supported files in the top-level directory only (no recursion)."""
+    def _iter_files(self, root: Path, use_listing: bool = False):
+        """Yield supported files in the top-level directory only (no recursion).
+
+        ``use_listing`` tells files from folders by the listing alone, without asking the share
+        about each one.
+        """
         try:
-            # scandir answers is_file() from the listing, without asking the share about each file.
-            with os.scandir(root) as listing:
-                entries = list(listing)
-            for entry in entries:
-                path = root / entry.name
-                if path.suffix.lower() in SUPPORTED_EXTENSIONS and entry.is_file():
-                    yield path
+            if use_listing:
+                with os.scandir(root) as listing:
+                    entries = list(listing)
+                for entry in entries:
+                    path = root / entry.name
+                    if path.suffix.lower() in SUPPORTED_EXTENSIONS and entry.is_file():
+                        yield path
+                return
+            for entry in root.iterdir():
+                if entry.is_file() and entry.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    yield entry
         except PermissionError as e:
             logger.warning("Permission denied: %s", e)
         except OSError as e:
