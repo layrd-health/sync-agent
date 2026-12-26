@@ -19,7 +19,9 @@ srv = ThreadingHTTPServer(("127.0.0.1", 39620), H); threading.Thread(target=srv.
 box = r"\\localhost\faxes"; hs = []
 for i in range(500):
     d = b"%d" % i + os.urandom(200_000); hs.append(hashlib.sha256(d).hexdigest()); open(rf"{box}\f{i}.pdf", "wb").write(d)
-time.sleep(6); subprocess.run([old, "--add-folder", box, "fax"], check=True)
+time.sleep(6); subprocess.run([old, "--add-folder", box, "fax"])
+# --add-folder crashes on printing an arrow when its output is not a console (0.7.3 too), after saving the folder.
+import sqlite3; c = sqlite3.connect(os.path.expandvars(r"%LOCALAPPDATA%\LayrdSync\LayrdSync\layrd_sync.db")); c.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('setup_complete', 'true')"); c.commit(); c.close()
 def io(pid):
     # PyInstaller onedir: one process
     return int(subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ReadTransferCount"], capture_output=True, text=True).stdout)
